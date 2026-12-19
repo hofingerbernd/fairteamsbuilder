@@ -1,5 +1,5 @@
 import { getDatabase } from '@netlify/database';
-import { getSettings, getUser } from '@netlify/identity';
+import { admin, getSettings, getUser } from '@netlify/identity';
 
 const headers = { 'Cache-Control': 'private, no-store' };
 
@@ -16,18 +16,26 @@ export default async function fairteamsState(request) {
   }
 
   try {
-    const user = await getUser();
-    if (!user?.id) return json({ message: 'Bitte anmelden.' }, 401);
-    if (!user.confirmedAt) return json({ message: 'Bitte bestätige deine E-Mail-Adresse.' }, 403);
+    const sessionUser = await getUser();
+    if (!sessionUser?.id) return json({ message: 'Bitte anmelden.' }, 401);
+
+    // A user resolved from session claims can lack persisted confirmation data.
+    const user = sessionUser.confirmedAt ? sessionUser : await admin.getUser(sessionUser.id);
+    if (user?.id !== sessionUser.id || !user.confirmedAt) {
+      return json({ message: 'Bitte bestätige deine E-Mail-Adresse.' }, 403);
+    }
 
     const email = user.email?.trim().toLowerCase();
+    const provider = user.provider ?? user.appMetadata?.provider
+      ?? sessionUser.provider ?? sessionUser.appMetadata?.provider;
+    const verifiedEmailAccount = provider === 'email' || (!provider && Boolean(user.invitedAt));
     const db = getDatabase();
     const [existing] = await db.sql`
       SELECT app_state, updated_at, source_user_id FROM fairteamsbuilder.user_states
       WHERE user_id = ${user.id}
     `;
 
-    if (!existing && email && (user.provider ?? user.appMetadata?.provider) === 'email') {
+    if (!existing && email && verifiedEmailAccount) {
       const settings = await getSettings();
       if (settings.autoconfirm === false) {
         // The entire claim happens in one SQL statement. Unique source IDs prevent
