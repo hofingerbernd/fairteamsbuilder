@@ -1,8 +1,9 @@
-import { getUser, handleAuthCallback, login, logout, signup } from '@netlify/identity';
+import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from '@netlify/identity';
 
 (function initFairteamsAuthCloud(global) {
   const authState = { user: null, storageUserId: null };
   const SIGNED_OUT_SCOPE = 'signed_out';
+  let inviteToken = null;
   let autoSaveTimer = null;
   let isApplyingRemoteState = false;
   let isHydratingCloudState = false;
@@ -156,16 +157,31 @@ import { getUser, handleAuthCallback, login, logout, signup } from '@netlify/ide
     const loadBtn = document.getElementById('cloudLoadBtn');
     const saveBtn = document.getElementById('cloudSaveBtn');
 
+    const acceptingInvite = !!inviteToken;
     const loggedIn = !!authState.user;
     const displayName = loggedIn ? displayNameFromUser(authState.user) : '';
     if (userLabel) {
       userLabel.textContent = loggedIn ? `Angemeldet: ${displayName}` : 'Nicht angemeldet.';
     }
     renderAuthTabLabel(tabLabel, loggedIn);
-    if (emailInput) emailInput.disabled = loggedIn;
-    if (passwordInput) passwordInput.disabled = loggedIn;
-    if (signInBtn) signInBtn.disabled = loggedIn;
-    if (signUpBtn) signUpBtn.disabled = loggedIn;
+    if (emailInput) {
+      emailInput.hidden = acceptingInvite;
+      emailInput.disabled = loggedIn || acceptingInvite;
+      const label = emailInput.labels?.[0];
+      if (label) label.hidden = acceptingInvite;
+    }
+    if (passwordInput) {
+      passwordInput.disabled = loggedIn;
+      passwordInput.autocomplete = acceptingInvite ? 'new-password' : 'current-password';
+    }
+    if (signInBtn) {
+      signInBtn.disabled = loggedIn;
+      signInBtn.textContent = acceptingInvite ? 'Einladung annehmen' : 'Anmelden';
+    }
+    if (signUpBtn) {
+      signUpBtn.disabled = loggedIn || acceptingInvite;
+      signUpBtn.hidden = acceptingInvite;
+    }
     if (signOutBtn) signOutBtn.disabled = !loggedIn;
     if (loadBtn) loadBtn.disabled = !loggedIn; // Legacy fallback (if old UI is cached)
     if (saveBtn) saveBtn.disabled = !loggedIn; // Legacy fallback (if old UI is cached)
@@ -200,19 +216,25 @@ import { getUser, handleAuthCallback, login, logout, signup } from '@netlify/ide
 
   async function signIn() {
     const { email, password } = readCredentials();
-    if (!email || !password) {
+    if (inviteToken && password.length < 6) {
+      setAuthStatus('Wähle ein Passwort mit mindestens 6 Zeichen.', true);
+      return;
+    }
+    if (!inviteToken && (!email || !password)) {
       setAuthStatus('Bitte E-Mail-Adresse und Passwort eingeben.', true);
       return;
     }
     try {
-      const user = await login(email, password);
+      const user = inviteToken ? await acceptInvite(inviteToken, password) : await login(email, password);
+      inviteToken = null;
       clearPassword();
       const result = await applySession(user);
       if (result?.ok) {
         setAuthStatus(result.loaded ? 'Anmeldung erfolgreich. Cloud-Stand geladen.' : 'Anmeldung erfolgreich.', false);
       }
     } catch (error) {
-      setAuthStatus(`Anmeldung fehlgeschlagen: ${mapAuthErrorMessage(error)}`, true);
+      const action = inviteToken ? 'Einladung konnte nicht angenommen werden' : 'Anmeldung fehlgeschlagen';
+      setAuthStatus(`${action}: ${mapAuthErrorMessage(error)}`, true);
     }
   }
 
@@ -429,7 +451,18 @@ import { getUser, handleAuthCallback, login, logout, signup } from '@netlify/ide
     bindAuthEvents();
     switchStorageScopeForUser(null);
     try {
+      if (new URLSearchParams(location.hash.slice(1)).has('invite_token') && !document.getElementById('authPassword')) {
+        location.replace(`/auth${location.hash}`);
+        return;
+      }
       const callback = await handleAuthCallback();
+      if (callback?.type === 'invite' && callback.token) {
+        inviteToken = callback.token;
+        await applySession(null);
+        setAuthStatus('Wähle ein Passwort, um deine Einladung anzunehmen.', false);
+        document.getElementById('authPassword')?.focus();
+        return;
+      }
       await applySession(callback?.user ?? await getUser());
     } catch (error) {
       renderAuthState();
