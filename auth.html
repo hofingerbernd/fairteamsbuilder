@@ -145,8 +145,8 @@
       <section class="auth-card">
         <div class="auth-fields">
           <div>
-            <label for="authEmail">Benutzername</label>
-            <input id="authEmail" type="text" placeholder="z.B. trainer01" autocomplete="username" />
+            <label for="authEmail">E-Mail-Adresse</label>
+            <input id="authEmail" type="email" placeholder="name@beispiel.at" autocomplete="username" required />
           </div>
           <div>
             <label for="authPassword">Passwort</label>
@@ -166,9 +166,8 @@
       </section>
     </main>
 
-    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-    <script src="./supabase-config.local.js"></script>
-    <script src="./supabase-config.js"></script>
-    <script src="./js/auth-cloud.js"></script>
+
+
+    <script defer src="/js/auth-cloud.bundle.js"></script>
   </body>
 </html>

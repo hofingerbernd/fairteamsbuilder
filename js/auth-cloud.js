@@ -1,11 +1,7 @@
-(function initFairteamsAuthCloud(global) {
-  const TABLE = 'fairteams_user_states';
-  const USERNAME_EMAIL_DOMAIN = 'fairteamsbuilder.app';
+import { getUser, handleAuthCallback, login, logout, signup } from '@netlify/identity';
 
-  const authState = {
-    client: null,
-    user: null
-  };
+(function initFairteamsAuthCloud(global) {
+  const authState = { user: null, storageUserId: null };
   const SIGNED_OUT_SCOPE = 'signed_out';
   let autoSaveTimer = null;
   let isApplyingRemoteState = false;
@@ -13,41 +9,30 @@
   let isSaving = false;
   let pendingSave = false;
 
-  function normalizeUsername(input) {
-    return String(input || '')
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, '')
-      .replace(/[^a-z0-9._-]/g, '');
-  }
-
-  function toSupabaseEmail(usernameOrEmail) {
-    const raw = String(usernameOrEmail || '').trim().toLowerCase();
-    if (!raw) return '';
-    if (raw.includes('@')) return raw;
-    const normalized = normalizeUsername(raw);
-    return normalized ? `${normalized}@${USERNAME_EMAIL_DOMAIN}` : '';
-  }
-
   function readCredentials() {
-    const usernameOrEmail = String(document.getElementById('authEmail')?.value || '').trim();
+    const input = document.getElementById('authEmail');
+    const email = String(input?.value || '').trim().toLowerCase();
     const password = String(document.getElementById('authPassword')?.value || '');
-    const email = toSupabaseEmail(usernameOrEmail);
-    return { usernameOrEmail, email, password };
+    return { email: input?.validity.valid ? email : '', password };
   }
 
   function displayNameFromUser(user) {
-    if (!user) return '';
-    const metaUsername =
-      user.user_metadata && typeof user.user_metadata.username === 'string'
-        ? user.user_metadata.username.trim()
-        : '';
-    if (metaUsername) return metaUsername;
-    const email = String(user.email || '').trim();
-    if (email.endsWith(`@${USERNAME_EMAIL_DOMAIN}`)) {
-      return email.replace(`@${USERNAME_EMAIL_DOMAIN}`, '');
-    }
-    return email || user.id;
+    return user?.name || user?.email || '';
+  }
+
+  async function cloudRequest(method, state) {
+    const response = await fetch('/.netlify/functions/fairteams-state', {
+      method,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      ...(method === 'PUT' ? {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(state)
+      } : {})
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.message || 'Cloud-Zugriff fehlgeschlagen.');
+    return data;
   }
 
   function setAuthStatus(message, isError) {
@@ -93,13 +78,13 @@
       return 'Zu viele Registrierungsversuche. Bitte kurz warten und erneut versuchen.';
     }
     if (lower.includes('invalid login credentials')) {
-      return 'Benutzername oder Passwort ist falsch.';
+      return 'E-Mail-Adresse oder Passwort ist falsch.';
     }
     if (lower.includes('user already registered')) {
-      return 'Benutzername ist bereits registriert. Bitte anmelden.';
+      return 'E-Mail-Adresse ist bereits registriert. Bitte anmelden.';
     }
     if (lower.includes('permission denied') || lower.includes('row-level security')) {
-      return 'Zugriff verweigert (RLS). Bitte Supabase-Policies prüfen.';
+      return 'Zugriff auf den Cloud-Stand verweigert.';
     }
     return raw;
   }
@@ -144,12 +129,6 @@
     return { categories: categories.length, pools };
   }
 
-  function readConfig() {
-    const url = String(global.FAIRTEAMS_SUPABASE_URL || '').trim();
-    const key = String(global.FAIRTEAMS_SUPABASE_ANON_KEY || '').trim();
-    return { url, key };
-  }
-
   function refreshAppViews() {
     if (typeof global.renderMultiPoolList === 'function') global.renderMultiPoolList();
     if (typeof global.renderSessionList === 'function') global.renderSessionList();
@@ -160,7 +139,8 @@
 
   function switchStorageScopeForUser(user) {
     if (typeof global.setStorageScope !== 'function') return;
-    const scope = user && user.id ? `user:${user.id}` : SIGNED_OUT_SCOPE;
+    const storageId = user && (authState.storageUserId || user.id);
+    const scope = storageId ? `user:${storageId}` : SIGNED_OUT_SCOPE;
     global.setStorageScope(scope);
     refreshAppViews();
   }
@@ -197,124 +177,74 @@
     }
   }
 
-  async function signIn() {
-    if (!authState.client) {
-      setAuthStatus('Supabase nicht konfiguriert.', true);
-      return;
-    }
-    const { usernameOrEmail, email, password } = readCredentials();
-    if (!usernameOrEmail || !password) {
-      setAuthStatus('Bitte Benutzername und Passwort eingeben.', true);
-      return;
-    }
-    if (!email) {
-      setAuthStatus('Benutzername enthält ungültige Zeichen.', true);
-      return;
-    }
-
-    const { error } = await authState.client.auth.signInWithPassword({ email, password });
-    if (error) {
-      setAuthStatus(`Anmeldung fehlgeschlagen: ${mapAuthErrorMessage(error)}`, true);
-      return;
-    }
-
-    let syncResult = null;
+  async function applySession(user) {
+    isHydratingCloudState = true;
     try {
-      isHydratingCloudState = true;
-      const { data: userData } = await authState.client.auth.getUser();
-      authState.user = userData && userData.user ? userData.user : authState.user;
-      switchStorageScopeForUser(authState.user);
+      authState.user = user;
+      authState.storageUserId = null;
+      pendingSave = false;
+      clearTimeout(autoSaveTimer);
+      switchStorageScopeForUser(user);
       renderAuthState();
-      syncResult = await syncCloudStateWithRetry(false);
-    } catch {
-      // Fallback auf onAuthStateChange
+      if (user) return await syncCloudStateWithRetry(false);
+      return null;
     } finally {
       isHydratingCloudState = false;
     }
+  }
 
-    const passwordInput = document.getElementById('authPassword');
-    if (passwordInput) passwordInput.value = '';
-    if (syncResult && syncResult.ok && syncResult.loaded) {
-      setAuthStatus('Anmeldung erfolgreich. Cloud-Stand geladen.', false);
-      setSyncStatus('Verbunden', 'success');
+  function clearPassword() {
+    const field = document.getElementById('authPassword');
+    if (field) field.value = '';
+  }
+
+  async function signIn() {
+    const { email, password } = readCredentials();
+    if (!email || !password) {
+      setAuthStatus('Bitte E-Mail-Adresse und Passwort eingeben.', true);
       return;
     }
-    if (syncResult && syncResult.ok && syncResult.reason === 'empty') {
-      setAuthStatus('Anmeldung erfolgreich. Noch kein Cloud-Stand vorhanden.', false);
-      setSyncStatus('Verbunden', 'success');
-      return;
+    try {
+      const user = await login(email, password);
+      clearPassword();
+      const result = await applySession(user);
+      if (result?.ok) {
+        setAuthStatus(result.loaded ? 'Anmeldung erfolgreich. Cloud-Stand geladen.' : 'Anmeldung erfolgreich.', false);
+      }
+    } catch (error) {
+      setAuthStatus(`Anmeldung fehlgeschlagen: ${mapAuthErrorMessage(error)}`, true);
     }
-    if (syncResult && !syncResult.ok) {
-      setAuthStatus(
-        `Anmeldung erfolgreich, aber Cloud-Stand konnte nicht geladen werden: ${formatLoadFailure(syncResult)}`,
-        true
-      );
-      return;
-    }
-    setAuthStatus('Anmeldung erfolgreich.', false);
-    setSyncStatus('Verbunden', 'success');
   }
 
   async function signUp() {
-    if (!authState.client) {
-      setAuthStatus('Supabase nicht konfiguriert.', true);
+    const { email, password } = readCredentials();
+    if (!email || password.length < 6) {
+      setAuthStatus('Bitte eine E-Mail-Adresse und ein Passwort mit mindestens 6 Zeichen eingeben.', true);
       return;
     }
-    const { usernameOrEmail, email, password } = readCredentials();
-    if (!usernameOrEmail || !password) {
-      setAuthStatus('Bitte einen Benutzernamen und ein Passwort anlegen.', true);
-      return;
-    }
-    if (!email) {
-      setAuthStatus('Benutzername enthält ungültige Zeichen.', true);
-      return;
-    }
-    if (password.length < 6) {
-      setAuthStatus('Passwort muss mindestens 6 Zeichen haben.', true);
-      return;
-    }
-
-    const { data, error } = await authState.client.auth.signUp({
-      email,
-      password,
-      options: {
-        data: {
-          username: normalizeUsername(usernameOrEmail)
-        }
-      }
-    });
-    if (error) {
+    try {
+      await signup(email, password);
+      clearPassword();
+      setAuthStatus('Bitte bestätige die Anmeldung über den Link in deiner E-Mail.', false);
+    } catch (error) {
       setAuthStatus(`Registrierung fehlgeschlagen: ${mapAuthErrorMessage(error)}`, true);
-      return;
     }
-
-    if (data && data.session) {
-      setAuthStatus('Registrierung erfolgreich. Du bist jetzt angemeldet.', false);
-      return;
-    }
-
-    setAuthStatus(
-      'Registrierung erfolgreich. Bitte E-Mail-Bestätigung in Supabase deaktivieren oder Mail bestätigen.',
-      false
-    );
   }
 
   async function signOut() {
-    if (!authState.client) return;
-    const { error } = await authState.client.auth.signOut();
-    if (error) {
+    try {
+      await logout();
+      clearPassword();
+      await applySession(null);
+      setAuthStatus('Abgemeldet.', false);
+    } catch (error) {
       setAuthStatus(`Abmeldung fehlgeschlagen: ${mapAuthErrorMessage(error)}`, true);
-      return;
     }
-    const passwordInput = document.getElementById('authPassword');
-    if (passwordInput) passwordInput.value = '';
-    setAuthStatus('Abgemeldet.', false);
-    setSyncStatus('Nicht verbunden', 'info');
   }
 
   async function saveCloudState(options = {}) {
     const silent = !!options.silent;
-    if (!authState.client || !authState.user) {
+    if (!authState.user) {
       if (!silent) setAuthStatus('Bitte zuerst anmelden.', true);
       return;
     }
@@ -340,94 +270,49 @@
       return;
     }
 
-    const payload = {
-      user_id: authState.user.id,
-      app_state: currentState,
-      updated_at: new Date().toISOString()
-    };
-
+    const currentUserId = authState.user.id;
     isSaving = true;
+    pendingSave = false;
     setSyncStatus('Synchronisiere ...', 'info');
-    const { error } = await authState.client.from(TABLE).upsert(payload, { onConflict: 'user_id' });
-    isSaving = false;
-    if (error) {
+    try {
+      await cloudRequest('PUT', currentState);
+      if (authState.user?.id !== currentUserId) return;
+      setSyncStatus(`Synchronisiert um ${formatTime(Date.now())}`, 'success');
+      if (!silent) setAuthStatus('Cloud speichern erfolgreich.', false);
+    } catch (error) {
+      if (authState.user?.id !== currentUserId) return;
       pendingSave = true;
       setSyncStatus('Synchronisierung fehlgeschlagen', 'error');
       if (!silent) setAuthStatus(`Cloud speichern fehlgeschlagen: ${mapAuthErrorMessage(error)}`, true);
       return;
+    } finally {
+      isSaving = false;
     }
-    pendingSave = false;
-    setSyncStatus(`Synchronisiert um ${formatTime(Date.now())}`, 'success');
-    if (!silent) setAuthStatus('Cloud speichern erfolgreich.', false);
-
-    if (pendingSave) {
-      pendingSave = false;
-      saveCloudState({ silent: true });
-    }
-  }
-
-  let emailColumnAvailable = true;
-
-  function isMissingEmailColumnError(error) {
-    const raw = String((error && error.message) || '').toLowerCase();
-    return raw.includes('fairteams_user_states.email') && raw.includes('does not exist');
-  }
-
-  async function fetchCloudStateRecord() {
-    if (!authState.client || !authState.user) {
-      return { data: null, error: null, source: null };
-    }
-
-    const byUserId = await authState.client
-      .from(TABLE)
-      .select('user_id, app_state, updated_at')
-      .eq('user_id', authState.user.id)
-      .maybeSingle();
-    if (byUserId.error) {
-      return { data: null, error: byUserId.error, source: 'user_id' };
-    }
-    if (byUserId.data && byUserId.data.app_state) {
-      return { data: byUserId.data, error: null, source: 'user_id' };
-    }
-
-    if (!emailColumnAvailable || !authState.user.email) {
-      return { data: byUserId.data || null, error: null, source: 'user_id' };
-    }
-
-    const byEmail = await authState.client
-      .from(TABLE)
-      .select('user_id, app_state, updated_at')
-      .eq('email', authState.user.email)
-      .maybeSingle();
-    if (byEmail.error) {
-      if (isMissingEmailColumnError(byEmail.error)) {
-        emailColumnAvailable = false;
-        return { data: byUserId.data || null, error: null, source: 'user_id' };
-      }
-      return { data: byUserId.data || null, error: null, source: 'user_id' };
-    }
-    if (byEmail.data && byEmail.data.app_state) {
-      return { data: byEmail.data, error: null, source: 'email' };
-    }
-
-    return { data: byUserId.data || byEmail.data || null, error: null, source: null };
+    if (pendingSave) void saveCloudState({ silent: true });
   }
 
   async function loadCloudState(options = {}) {
     const silent = !!options.silent;
-    if (!authState.client || !authState.user) {
+    if (!authState.user) {
       if (!silent) setAuthStatus('Bitte zuerst anmelden.', true);
       return { ok: false, loaded: false, reason: 'not_authenticated' };
     }
 
-    const { data, error, source } = await fetchCloudStateRecord();
-
-    if (error) {
+    const currentUserId = authState.user.id;
+    let data;
+    try {
+      ({ state: data } = await cloudRequest('GET'));
+    } catch (error) {
       if (!silent) setAuthStatus(`Cloud laden fehlgeschlagen: ${mapAuthErrorMessage(error)}`, true);
-      const readable = mapAuthErrorMessage(error);
-      setSyncStatus(`Cloud-Stand konnte nicht geladen werden (${readable})`, 'error');
-      console.error('[fairteams] cloud load failed', error);
+      setSyncStatus('Cloud-Stand konnte nicht geladen werden', 'error');
       return { ok: false, loaded: false, reason: 'query_error', error };
+    }
+    if (authState.user?.id !== currentUserId) {
+      return { ok: false, loaded: false, reason: 'not_authenticated' };
+    }
+    if (data?.source_user_id && authState.storageUserId !== data.source_user_id) {
+      authState.storageUserId = data.source_user_id;
+      switchStorageScopeForUser(authState.user);
     }
     if (!data || !data.app_state) {
       if (!silent) setAuthStatus('Kein Cloud-Stand vorhanden.', false);
@@ -483,17 +368,7 @@
         'success'
       );
       if (!silent) setAuthStatus('Cloud-Stand geladen.', false);
-      if (source === 'email' && authState.user && authState.user.id) {
-        await authState.client.from(TABLE).upsert(
-          {
-            user_id: authState.user.id,
-            app_state: data.app_state,
-            updated_at: new Date().toISOString()
-          },
-          { onConflict: 'user_id' }
-        );
-      }
-      return { ok: true, loaded: true, reason: 'loaded', source };
+      return { ok: true, loaded: true, reason: 'loaded' };
     } catch (e) {
       if (!silent) setAuthStatus(`Cloud-Daten ungültig: ${e.message}`, true);
       setSyncStatus('Cloud-Daten ungültig', 'error');
@@ -504,7 +379,7 @@
   }
 
   function scheduleAutoSave() {
-    if (!authState.client || !authState.user || isApplyingRemoteState || isHydratingCloudState) return;
+    if (!authState.user || isApplyingRemoteState || isHydratingCloudState) return;
     if (autoSaveTimer) clearTimeout(autoSaveTimer);
     autoSaveTimer = setTimeout(() => {
       saveCloudState({ silent: true });
@@ -553,70 +428,13 @@
   async function bootstrap() {
     bindAuthEvents();
     switchStorageScopeForUser(null);
-
-    const { url, key } = readConfig();
-    if (!url || !key || !global.supabase || typeof global.supabase.createClient !== 'function') {
-      setAuthStatus('Supabase nicht konfiguriert. Trage URL/Anon Key in supabase-config.js ein.', true);
+    try {
+      const callback = await handleAuthCallback();
+      await applySession(callback?.user ?? await getUser());
+    } catch (error) {
       renderAuthState();
-      return;
+      setAuthStatus(`Sitzung konnte nicht geladen werden: ${mapAuthErrorMessage(error)}`, true);
     }
-
-    authState.client = global.supabase.createClient(url, key, {
-      auth: {
-        persistSession: true,
-        autoRefreshToken: true,
-        detectSessionInUrl: true
-      }
-    });
-
-    const { data, error } = await authState.client.auth.getSession();
-    if (error) {
-      setAuthStatus(`Session konnte nicht geladen werden: ${mapAuthErrorMessage(error)}`, true);
-    }
-
-    authState.user = data && data.session ? data.session.user : null;
-    if (authState.user) {
-      try {
-        isHydratingCloudState = true;
-        switchStorageScopeForUser(authState.user);
-        renderAuthState();
-        await syncCloudStateWithRetry(true);
-      } finally {
-        isHydratingCloudState = false;
-      }
-    } else {
-      switchStorageScopeForUser(null);
-      renderAuthState();
-      setSyncStatus('Nicht verbunden', 'info');
-    }
-
-    authState.client.auth.onAuthStateChange(async (event, session) => {
-      const previousUserId = authState.user && authState.user.id ? authState.user.id : null;
-      authState.user = session ? session.user : null;
-      const nextUserId = authState.user && authState.user.id ? authState.user.id : null;
-
-      if (!authState.user) {
-        switchStorageScopeForUser(null);
-        renderAuthState();
-        setSyncStatus('Nicht verbunden', 'info');
-        return;
-      }
-
-      // Token-Refresh darf lokale Änderungen nicht mit älteren Cloud-Daten überschreiben.
-      if (event === 'TOKEN_REFRESHED' && previousUserId === nextUserId) {
-        renderAuthState();
-        return;
-      }
-
-      try {
-        isHydratingCloudState = true;
-        switchStorageScopeForUser(authState.user);
-        renderAuthState();
-        await syncCloudStateWithRetry(true);
-      } finally {
-        isHydratingCloudState = false;
-      }
-    });
   }
 
   document.addEventListener('DOMContentLoaded', bootstrap);

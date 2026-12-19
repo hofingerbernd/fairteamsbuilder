@@ -1,7 +1,14 @@
 {
   "name": "fairteamsbuilder",
   "private": true,
+  "scripts": {
+    "build": "node scripts/import-fairteams-states.mjs && esbuild js/auth-cloud.js --bundle --platform=browser --outfile=js/auth-cloud.bundle.js"
+  },
   "dependencies": {
-    "@netlify/database": "2.0.3"
+    "@netlify/database": "2.0.3",
+    "@netlify/identity": "2.0.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
   }
 }

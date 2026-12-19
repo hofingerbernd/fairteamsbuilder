@@ -1,0 +1,78 @@
+import { getDatabase } from '@netlify/database';
+import { getSettings, getUser } from '@netlify/identity';
+
+const headers = { 'Cache-Control': 'private, no-store' };
+
+function json(body, status = 200) {
+  return Response.json(body, { status, headers });
+}
+
+export default async function fairteamsState(request) {
+  if (request.method !== 'GET' && request.method !== 'PUT') {
+    return new Response(null, { status: 405, headers: { ...headers, Allow: 'GET, PUT' } });
+  }
+  if (request.method === 'PUT' && request.headers.get('origin') !== new URL(request.url).origin) {
+    return json({ message: 'Zugriff verweigert.' }, 403);
+  }
+
+  try {
+    const user = await getUser();
+    if (!user?.id) return json({ message: 'Bitte anmelden.' }, 401);
+    if (!user.confirmedAt) return json({ message: 'Bitte bestätige deine E-Mail-Adresse.' }, 403);
+
+    const email = user.email?.trim().toLowerCase();
+    const db = getDatabase();
+    const [existing] = await db.sql`
+      SELECT app_state, updated_at, source_user_id FROM fairteamsbuilder.user_states
+      WHERE user_id = ${user.id}
+    `;
+
+    if (!existing && email && (user.provider ?? user.appMetadata?.provider) === 'email') {
+      const settings = await getSettings();
+      if (settings.autoconfirm === false) {
+        // The entire claim happens in one SQL statement. Unique source IDs prevent
+        // a second Netlify account from taking over the same imported App state.
+        await db.sql`
+          INSERT INTO fairteamsbuilder.user_states (user_id, app_state, updated_at, source_user_id)
+          SELECT ${user.id}, app_state, updated_at, source_user_id
+          FROM fairteamsbuilder.pending_user_states WHERE verified_email = ${email}
+          ON CONFLICT DO NOTHING
+        `;
+      }
+    }
+
+    if (request.method === 'GET') {
+      const state = existing ?? (await db.sql`
+        SELECT app_state, updated_at, source_user_id FROM fairteamsbuilder.user_states
+        WHERE user_id = ${user.id}
+      `)[0];
+      return json({ state: state ?? null });
+    }
+
+    const type = request.headers.get('content-type')?.split(';')[0];
+    if (type !== 'application/json') return json({ message: 'Ungültiges Datenformat.' }, 415);
+    const input = await request.text();
+    if (new TextEncoder().encode(input).byteLength > 4_000_000) {
+      return json({ message: 'Der App-Stand ist zu groß.' }, 413);
+    }
+
+    let state;
+    try {
+      state = JSON.parse(input);
+    } catch {
+      return json({ message: 'Ungültiger App-Stand.' }, 400);
+    }
+    if (!state || typeof state !== 'object' || Array.isArray(state)) {
+      return json({ message: 'Ungültiger App-Stand.' }, 400);
+    }
+
+    await db.sql`
+      INSERT INTO fairteamsbuilder.user_states (user_id, app_state)
+      VALUES (${user.id}, ${input}::jsonb)
+      ON CONFLICT (user_id) DO UPDATE SET app_state = EXCLUDED.app_state, updated_at = now()
+    `;
+    return json({ ok: true });
+  } catch {
+    return json({ message: 'Der Cloud-Stand konnte nicht verarbeitet werden.' }, 503);
+  }
+}
