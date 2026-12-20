@@ -7,6 +7,33 @@ function json(body, status = 200) {
   return Response.json(body, { status, headers });
 }
 
+// Some Functions contexts lack an Identity user even with a valid browser session.
+// Only Netlify's own Identity endpoint may authenticate the bearer in that case.
+async function resolveSessionUser(request) {
+  const sessionUser = await getUser();
+  if (sessionUser?.id) return sessionUser;
+  const authorization = request.headers.get('authorization');
+  if (!authorization?.startsWith('Bearer ') || !process.env.URL) return null;
+  const endpoint = new URL('/.netlify/identity/user', process.env.URL);
+  if (endpoint.protocol !== 'https:') return null;
+  const response = await fetch(endpoint, {
+    headers: { Authorization: authorization },
+    redirect: 'error',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(5000)
+  });
+  if (response.status === 401 || response.status === 403) return null;
+  if (!response.ok) throw new Error('Identity unavailable');
+  const profile = await response.json();
+  return {
+    id: profile.id,
+    email: profile.email,
+    confirmedAt: profile.confirmed_at,
+    invitedAt: profile.invited_at,
+    appMetadata: profile.app_metadata
+  };
+}
+
 export default async function fairteamsState(request) {
   if (request.method !== 'GET' && request.method !== 'PUT') {
     return new Response(null, { status: 405, headers: { ...headers, Allow: 'GET, PUT' } });
@@ -16,8 +43,13 @@ export default async function fairteamsState(request) {
   }
 
   try {
-    const sessionUser = await getUser();
+    const sessionUser = await resolveSessionUser(request);
     if (!sessionUser?.id) return json({ message: 'Bitte anmelden.' }, 401);
+    // This header can reject a stale tab, but never authorizes a request.
+    const expectedId = request.headers.get('x-fairteams-user');
+    if (expectedId && expectedId !== sessionUser.id) {
+      return json({ message: 'Konto gewechselt. Bitte die Seite neu laden.' }, 409);
+    }
 
     // A user resolved from session claims can lack persisted confirmation data.
     const user = sessionUser.confirmedAt ? sessionUser : await admin.getUser(sessionUser.id);

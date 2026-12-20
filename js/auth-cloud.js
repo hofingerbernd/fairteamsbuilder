@@ -1,4 +1,4 @@
-import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from '@netlify/identity';
+import { acceptInvite, getUser, handleAuthCallback, login, logout, refreshSession, signup } from '@netlify/identity';
 
 (function initFairteamsAuthCloud(global) {
   const authState = { user: null, storageUserId: null };
@@ -9,6 +9,8 @@ import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from
   let isHydratingCloudState = false;
   let isSaving = false;
   let pendingSave = false;
+  let sessionVersion = 0;
+  let cloudReady = false;
 
   function readCredentials() {
     const input = document.getElementById('authEmail');
@@ -22,17 +24,31 @@ import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from
   }
 
   async function cloudRequest(method, state) {
+    const version = sessionVersion;
+    const userId = authState.user.id;
+    // Let Identity renew a near-expired session before the function reads it.
+    await refreshSession();
+    if (version !== sessionVersion) throw new Error('Sitzung gewechselt.');
+    const headers = { 'X-Fairteams-User': userId };
+    const token = document.cookie.match(/(?:^|;\s*)nf_jwt=([^;]+)/)?.[1];
+    if (token) headers.Authorization = 'Bearer ' + decodeURIComponent(token);
+    if (method === 'PUT') headers['Content-Type'] = 'application/json';
     const response = await fetch('/.netlify/functions/fairteams-state', {
       method,
+      headers,
+      mode: 'same-origin',
+      redirect: 'error',
       credentials: 'same-origin',
       cache: 'no-store',
-      ...(method === 'PUT' ? {
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(state)
-      } : {})
+      body: method === 'PUT' ? JSON.stringify(state) : undefined
     });
+    if (response.status === 401) {
+      throw Object.assign(new Error('Cloud-Sitzung ungültig. Bitte erneut anmelden.'), { status: 401 });
+    }
     const data = await response.json();
-    if (!response.ok) throw new Error(data.message || 'Cloud-Zugriff fehlgeschlagen.');
+    if (!response.ok) {
+      throw Object.assign(new Error(data.message || 'Cloud-Zugriff fehlgeschlagen.'), { status: response.status });
+    }
     return data;
   }
 
@@ -194,18 +210,21 @@ import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from
   }
 
   async function applySession(user) {
+    const version = ++sessionVersion;
+    cloudReady = false;
     isHydratingCloudState = true;
     try {
       authState.user = user;
       authState.storageUserId = null;
       pendingSave = false;
       clearTimeout(autoSaveTimer);
+      setAuthStatus('', false);
       switchStorageScopeForUser(user);
       renderAuthState();
-      if (user) return await syncCloudStateWithRetry(false);
+      if (user) return await syncCloudStateWithRetry();
       return null;
     } finally {
-      isHydratingCloudState = false;
+      if (version === sessionVersion) isHydratingCloudState = false;
     }
   }
 
@@ -228,10 +247,7 @@ import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from
       const user = inviteToken ? await acceptInvite(inviteToken, password) : await login(email, password);
       inviteToken = null;
       clearPassword();
-      const result = await applySession(user);
-      if (result?.ok) {
-        setAuthStatus(result.loaded ? 'Anmeldung erfolgreich. Cloud-Stand geladen.' : 'Anmeldung erfolgreich.', false);
-      }
+      await applySession(user);
     } catch (error) {
       const action = inviteToken ? 'Einladung konnte nicht angenommen werden' : 'Anmeldung fehlgeschlagen';
       setAuthStatus(`${action}: ${mapAuthErrorMessage(error)}`, true);
@@ -270,6 +286,8 @@ import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from
       if (!silent) setAuthStatus('Bitte zuerst anmelden.', true);
       return;
     }
+    // Never push a default local state over data we could not read.
+    if (!cloudReady) return;
     if (!navigator.onLine) {
       pendingSave = true;
       setSyncStatus('Offline - Änderungen werden später synchronisiert', 'error');
@@ -292,17 +310,22 @@ import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from
       return;
     }
 
-    const currentUserId = authState.user.id;
+    const version = sessionVersion;
     isSaving = true;
     pendingSave = false;
     setSyncStatus('Synchronisiere ...', 'info');
     try {
       await cloudRequest('PUT', currentState);
-      if (authState.user?.id !== currentUserId) return;
+      if (version !== sessionVersion) return;
       setSyncStatus(`Synchronisiert um ${formatTime(Date.now())}`, 'success');
       if (!silent) setAuthStatus('Cloud speichern erfolgreich.', false);
     } catch (error) {
-      if (authState.user?.id !== currentUserId) return;
+      if (version !== sessionVersion) return;
+      if (error.status === 401 || error.status === 409) {
+        await applySession(null);
+        setAuthStatus(error.message, true);
+        return;
+      }
       pendingSave = true;
       setSyncStatus('Synchronisierung fehlgeschlagen', 'error');
       if (!silent) setAuthStatus(`Cloud speichern fehlgeschlagen: ${mapAuthErrorMessage(error)}`, true);
@@ -313,32 +336,30 @@ import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from
     if (pendingSave) void saveCloudState({ silent: true });
   }
 
-  async function loadCloudState(options = {}) {
-    const silent = !!options.silent;
+  async function loadCloudState() {
     if (!authState.user) {
-      if (!silent) setAuthStatus('Bitte zuerst anmelden.', true);
       return { ok: false, loaded: false, reason: 'not_authenticated' };
     }
 
-    const currentUserId = authState.user.id;
+    const version = sessionVersion;
     let data;
     try {
       ({ state: data } = await cloudRequest('GET'));
     } catch (error) {
-      if (!silent) setAuthStatus(`Cloud laden fehlgeschlagen: ${mapAuthErrorMessage(error)}`, true);
-      setSyncStatus('Cloud-Stand konnte nicht geladen werden', 'error');
       return { ok: false, loaded: false, reason: 'query_error', error };
     }
-    if (authState.user?.id !== currentUserId) {
+    if (version !== sessionVersion) {
       return { ok: false, loaded: false, reason: 'not_authenticated' };
+    }
+    if (data !== null && (!data?.app_state || typeof data.app_state !== 'object' || Array.isArray(data.app_state))) {
+      return { ok: false, loaded: false, reason: 'invalid_data', error: new Error('Cloud-Daten ungültig.') };
     }
     if (data?.source_user_id && authState.storageUserId !== data.source_user_id) {
       authState.storageUserId = data.source_user_id;
       switchStorageScopeForUser(authState.user);
     }
-    if (!data || !data.app_state) {
-      if (!silent) setAuthStatus('Kein Cloud-Stand vorhanden.', false);
-      setSyncStatus('Keine Cloud-Daten vorhanden', 'info');
+    if (data === null) {
+      setSyncStatus('Cloud verbunden. Noch keine Daten gespeichert.', 'info');
       return { ok: true, loaded: false, reason: 'empty' };
     }
 
@@ -367,12 +388,11 @@ import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from
           `Lokaler Stand (${localCounts.categories}K/${localCounts.pools}P) ist neuer als Cloud - lokaler Stand bleibt aktiv`,
           'info'
         );
-        saveCloudState({ silent: true });
         return { ok: true, loaded: false, reason: 'local_newer' };
       }
 
       if (typeof global.applyImportedState !== 'function') {
-        setSyncStatus(`Verbunden (${cloudCounts.categories}K/${cloudCounts.pools}P in Cloud)`, 'success');
+        setSyncStatus('Cloud verbunden.', 'success');
         return { ok: true, loaded: false, reason: 'no_state_target' };
       }
       isApplyingRemoteState = true;
@@ -389,11 +409,8 @@ import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from
         `Synchronisiert ${cloudCounts.categories}K/${cloudCounts.pools}P -> ${appliedCounts.categories}K/${appliedCounts.pools}P um ${formatTime(Date.now())}`,
         'success'
       );
-      if (!silent) setAuthStatus('Cloud-Stand geladen.', false);
       return { ok: true, loaded: true, reason: 'loaded' };
     } catch (e) {
-      if (!silent) setAuthStatus(`Cloud-Daten ungültig: ${e.message}`, true);
-      setSyncStatus('Cloud-Daten ungültig', 'error');
       return { ok: false, loaded: false, reason: 'invalid_data', error: e };
     } finally {
       isApplyingRemoteState = false;
@@ -408,23 +425,32 @@ import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from
     }, 700);
   }
 
-  async function syncCloudStateWithRetry(silent = true, retries = 3, delayMs = 450) {
-    let lastResult = { ok: false, loaded: false, reason: 'unknown' };
-    for (let attempt = 0; attempt < retries; attempt++) {
-      lastResult = await loadCloudState({ silent });
-      if (
-        lastResult &&
-        lastResult.ok &&
-        (lastResult.loaded || lastResult.reason === 'empty' || lastResult.reason === 'local_newer')
-      ) {
-        return lastResult;
+  async function syncCloudStateWithRetry() {
+    const version = sessionVersion;
+    setSyncStatus('Cloud-Verbindung wird geprüft …');
+    let result;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise((resolve) => setTimeout(resolve, 450));
+      if (version !== sessionVersion) return;
+      result = await loadCloudState();
+      if (version !== sessionVersion) return;
+      // The login page only checks connectivity and has no state importer.
+      if (result.ok) {
+        cloudReady = true;
+        if (result.reason === 'local_newer') void saveCloudState({ silent: true });
+        return result;
       }
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (result.reason !== 'query_error' || [403, 409].includes(result.error.status)) break;
     }
-    if (!silent) {
-      setAuthStatus(`Cloud-Stand konnte nicht geladen werden: ${formatLoadFailure(lastResult)}`, true);
+    cloudReady = false;
+    if ([401, 409].includes(result.error?.status)) {
+      await applySession(null);
+      setAuthStatus(result.error.message, true);
+    } else {
+      setSyncStatus('');
+      setAuthStatus(`Cloud-Stand konnte nicht geladen werden: ${formatLoadFailure(result)}`, true);
     }
-    return lastResult;
+    return result;
   }
 
   function bindAuthEvents() {
@@ -432,14 +458,13 @@ import { acceptInvite, getUser, handleAuthCallback, login, logout, signup } from
     document.getElementById('signUpBtn')?.addEventListener('click', signUp);
     document.getElementById('signOutBtn')?.addEventListener('click', signOut);
     document.getElementById('cloudSaveBtn')?.addEventListener('click', saveCloudState);
-    document.getElementById('cloudLoadBtn')?.addEventListener('click', loadCloudState);
+    document.getElementById('cloudLoadBtn')?.addEventListener('click', () => applySession(authState.user));
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('fairteams:state-saved', scheduleAutoSave);
       window.addEventListener('online', () => {
-        setSyncStatus('Online - synchronisiere ...', 'info');
-        if (!isHydratingCloudState && (pendingSave || authState.user)) {
-          saveCloudState({ silent: true });
-        }
+        if (isHydratingCloudState || !authState.user) return;
+        if (cloudReady && pendingSave) void saveCloudState({ silent: true });
+        else void applySession(authState.user);
       });
       window.addEventListener('offline', () => {
         setSyncStatus('Offline - warte auf Verbindung', 'error');
